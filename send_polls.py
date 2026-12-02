@@ -6,21 +6,26 @@ Modes:
   --mode=quiz        (1 PM Mon-Fri)      → intro + 5 PYQ polls → all groups
   --mode=checkin     (5 PM daily)        → daily checkin / Saturday weekly review
   --mode=solution    (10 PM Mon-Fri)     → 5 solution messages → all groups
-  --mode=college     (3 PM Mon-Wed-Fri)  → random IIT campus photo → all groups
 
 All student-facing text is now generated/written in Hindi, typed in the
 Roman/English alphabet (i.e. Hinglish-texting style, NOT Devanagari, NOT
 plain English). Internal admin email alerts are left in English since
 those are only for you.
 
+Timing: GitHub cron fires ~45 min BEFORE each send time (see daily.yml). The
+script generates its content, then sleeps until the exact IST time in
+SEND_TIMES before posting. If the runner is already late, it sends at once.
+Set SKIP_WAIT=1 to send immediately (manual workflow_dispatch runs do this).
+
 GitHub Secrets required:
   PW_TOKEN, GROQ_API_KEY, ALERT_EMAIL, GMAIL_APP_PWD
   GDRIVE_SA_JSON    — full JSON of Google service account key
-  GDRIVE_FOLDER_ID  — ID of the Drive folder containing college photos
+  GDRIVE_FOLDER_ID  — ID of the Drive folder where each day's questions JSON is backed up (optional)
 """
 
 import os, sys, json, random, time, argparse, smtplib, traceback, re
 from datetime import date, datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from email.mime.text import MIMEText
 
@@ -60,6 +65,7 @@ GROUPS = [
     {"name": "Group 1", "groupId": "6a6c68608e0d0ed8af94391e", "conversationId": "6a6c68731835c5e9d05b6ee9"},
     {"name": "Group 2", "groupId": "6a6c68669f98d00a9f573d76", "conversationId": "6a6c68764555218f708ecc82"},
     {"name": "Group 3", "groupId": "6a703e7927d4e967fe9107ef", "conversationId": "6a703e7a8779ade78b5f7348"},
+    {"name": "Group 4", "groupId": "6afb70889c96a1b1cad8bb91", "conversationId": "6afb7088d95c3f2e121f7ed4"},
 ]
 
 # ─── SUBJECT ROTATION ─────────────────────────────────────────────────────────
@@ -76,14 +82,62 @@ SUBJECT_MIXES = [
 
 HISTORY_FILE     = Path("history.json")
 TODAY_Q_FILE     = Path("todays_questions.json")
-SENT_PHOTOS_FILE = Path("sent_photos.json")
 PDF_DIR          = Path("pdfs")
 BANK_DIR         = Path("pdfs/banks")
 
 # ─── HELPERS ──────────────────────────────────────────────────────────────────
 
+# ─── TIMING (IST) ─────────────────────────────────────────────────────────────
+# GitHub cron is best-effort: jobs start late, sometimes by a lot. So the
+# workflow starts each job ~45 min EARLY, and the script waits here until the
+# exact IST send time before posting anything. If the runner is already past
+# the send time, it sends immediately (never waits for tomorrow).
+
+IST = ZoneInfo("Asia/Kolkata")
+
+# Exact IST wall-clock time each mode should post to the groups. Edit here.
+SEND_TIMES = {
+    "motivation": "08:00",
+    "quiz":       "13:00",
+    "checkin":    "17:00",
+    "solution":   "22:00",
+}
+
+# Never wait longer than this (guards against sleeping on a mis-timed run).
+MAX_WAIT_MIN = 60
+
+
+def now_ist() -> datetime:
+    return datetime.now(IST)
+
+
+def today_ist() -> date:
+    """Today's date in IST (the runner's own clock is UTC, which is a day
+    behind IST for the first 5.5 hours after midnight IST)."""
+    return now_ist().date()
+
+
 def log(msg):
-    print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
+    print(f"[{now_ist().strftime('%H:%M:%S IST')}] {msg}")
+
+
+def wait_until_send_time(mode: str):
+    """Sleep until SEND_TIMES[mode] IST. Call AFTER content is generated and
+    right BEFORE the first message is posted."""
+    if os.environ.get("SKIP_WAIT") == "1":
+        log("SKIP_WAIT set (manual run) — sending immediately.")
+        return
+    hh, mm = map(int, SEND_TIMES[mode].split(":"))
+    now    = now_ist()
+    target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    wait   = (target - now).total_seconds()
+    if wait <= 0:
+        log(f"Send time {SEND_TIMES[mode]} IST already passed by {-wait / 60:.1f} min — sending now.")
+    elif wait > MAX_WAIT_MIN * 60:
+        log(f"Send time {SEND_TIMES[mode]} IST is {wait / 60:.0f} min away (> {MAX_WAIT_MIN}) — not waiting, sending now.")
+    else:
+        log(f"Content ready. Waiting {wait:.0f}s until {SEND_TIMES[mode]} IST...")
+        time.sleep(wait)
 
 
 def send_alert(subject, body):
@@ -265,59 +319,6 @@ def send_message(group, text) -> bool:
         return False
 
 
-# ─── PW: UPLOAD + SEND IMAGE ──────────────────────────────────────────────────
-
-def upload_image(image_path: str) -> str:
-    path = Path(image_path)
-    log(f"Uploading image: {path.name} ({path.stat().st_size // 1024} KB)")
-    with open(path, "rb") as f:
-        files = {"file": (path.name, f, "image/jpeg")}
-        r = requests.post(
-            f"{BASE_URL}/v1/files",
-            headers=HEADERS, files=files, timeout=30
-        )
-    if r.status_code in (200, 201):
-        data     = r.json()
-        image_id = (
-            data.get("data", {}).get("_id")
-            or data.get("data", {}).get("imageId")
-            or data.get("_id")
-            or data.get("imageId")
-        )
-        if not image_id:
-            raise Exception(f"imageId not found in response: {data}")
-        log(f"✅ Image uploaded → imageId: {image_id}")
-        return image_id
-    raise Exception(f"Upload failed: {r.status_code} {r.text[:300]}")
-
-
-def send_image_message(group, image_id, file_size_kb) -> bool:
-    payload = {
-        "batchId":   BATCH_ID,
-        "groupId":   group["groupId"],
-        "role":      "Mentor",
-        "type":      "image",
-        "imageId":   image_id,
-        "filePages": 0,
-        "fileSize":  file_size_kb,
-    }
-    success = False
-    try:
-        r = requests.post(
-            f"{BASE_URL}/v1/conversation/{group['conversationId']}/chat",
-            headers=JSON_HEADERS, json=payload, timeout=15
-        )
-        if r.status_code in (200, 201):
-            log(f"  ✅ Image sent → {group['name']}")
-            success = True
-        else:
-            log(f"  ⚠️  Image failed → {group['name']}: {r.status_code} {r.text[:150]}")
-    except Exception as e:
-        log(f"  ❌ Image error → {group['name']}: {e}")
-    time.sleep(1)
-    return success
-
-
 # ─── PW: SEND POLL (TWO-STEP) ─────────────────────────────────────────────────
 
 def send_poll(group, question) -> bool:
@@ -406,7 +407,7 @@ def send_poll(group, question) -> bool:
 
 def get_questions_drive_filename() -> str:
     """Filename includes today's date — e.g. arjuna_questions_2026-08-07.json"""
-    return f"arjuna_questions_{date.today()}.json"
+    return f"arjuna_questions_{today_ist()}.json"
 
 def get_drive_service(readonly=True):
     from google.oauth2 import service_account
@@ -478,27 +479,6 @@ def download_json_from_drive() -> dict:
     return json.loads(fh.read().decode("utf-8"))
 
 
-def list_drive_photos(service):
-    results = service.files().list(
-        q=f"'{GDRIVE_FOLDER_ID}' in parents and mimeType contains 'image/' and trashed=false",
-        fields="files(id, name)",
-        pageSize=500
-    ).execute()
-    return results.get("files", [])
-
-
-def download_drive_photo(service, file_id, dest_path):
-    from googleapiclient.http import MediaIoBaseDownload
-    import io
-    request = service.files().get_media(fileId=file_id)
-    fh      = io.FileIO(dest_path, "wb")
-    dl      = MediaIoBaseDownload(fh, request)
-    done    = False
-    while not done:
-        _, done = dl.next_chunk()
-    fh.close()
-
-
 # ─── VERIFIED PYQ BANK (hand-transcribed from official PW PDFs) ──────────────
 
 def load_question_bank(subject: str) -> list:
@@ -551,7 +531,7 @@ def sample_pyq_text(subject, chars=3000):
     text  = fname.read_text(encoding="utf-8", errors="ignore")
     if len(text) <= chars:
         return text
-    seed  = date.today().toordinal() * 100 + hash(subject) % 100
+    seed  = today_ist().toordinal() * 100 + hash(subject) % 100
     random.seed(seed)
     start = random.randint(0, len(text) - chars)
     chunk = text[start: start + chars]
@@ -627,7 +607,7 @@ def generate_intro_message(subjects):
     prompt = f"""Write a short energetic motivational message before a JEE daily quiz.
 
 Today's subjects: {subject_str}
-Today's date: {date.today().strftime('%A, %d %B %Y')}
+Today's date: {today_ist().strftime('%A, %d %B %Y')}
 
 Rules:
 - 1-2 lines max
@@ -683,12 +663,12 @@ Return ONLY JSON: {"quote": "quote text"}"""
         "iit_dream_visualization", "competition_mindset",
         "time_management", "mental_toughness",
     ]
-    cat = categories[date.today().toordinal() % len(categories)]
+    cat = categories[today_ist().toordinal() % len(categories)]
     resp = groq_client.chat.completions.create(
         model=GROQ_MODEL,
         messages=[
             {"role": "system", "content": system},
-            {"role": "user",   "content": f"Category: {cat}\nSeed: {date.today().toordinal()}"},
+            {"role": "user",   "content": f"Category: {cat}\nSeed: {today_ist().toordinal()}"},
         ],
         temperature=0.88,
         max_tokens=400,
@@ -709,39 +689,6 @@ Return ONLY JSON: {"quote": "quote text"}"""
     return quote
 
 
-# ─── GROQ: COLLEGE CAPTION ────────────────────────────────────────────────────
-
-def generate_college_caption(photo_name):
-    prompt = f"""Write a short punchy caption to send with an IIT campus photo to JEE aspirants.
-
-Photo filename hint: {photo_name}
-Seed for variety: {date.today().toordinal()}
-
-Rules:
-- 1-2 lines max
-- Make the student WANT to be there
-- LANGUAGE: Hindi written in Roman/English script only (Hinglish texting style) — not plain English
-- No hashtags
-
-Return ONLY the caption text."""
-    try:
-        resp = groq_client.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.92,
-            max_tokens=300,
-            reasoning_effort="low",
-        )
-        content = (resp.choices[0].message.content or "").strip()
-        if not content:
-            log("[WARN] Caption came back empty (reasoning ate the token budget)")
-            return "Ek din yahaan padhoge tum bhi 🎓"
-        return content
-    except Exception as e:
-        log(f"[WARN] Caption generation failed: {e}")
-        return "Ek din yahaan padhoge tum bhi 🎓"
-
-
 # ─── GROQ: DAILY CHECKIN ──────────────────────────────────────────────────────
 
 def generate_daily_checkin_message():
@@ -749,8 +696,8 @@ def generate_daily_checkin_message():
 1. How their day is going
 2. Whether they covered today's study target
 
-Today is {date.today().strftime('%A, %d %B %Y')}.
-Seed: {date.today().toordinal()}
+Today is {today_ist().strftime('%A, %d %B %Y')}.
+Seed: {today_ist().toordinal()}
 
 Rules:
 - Sound like a caring mentor
@@ -785,8 +732,8 @@ def generate_weekly_review_message():
 1. Rate their week out of 10
 2. Share how their week went
 
-Week ending: {date.today().strftime('%d %B %Y')}
-Seed: {date.today().toordinal()}
+Week ending: {today_ist().strftime('%d %B %Y')}
+Seed: {today_ist().toordinal()}
 
 Rules:
 - Warm reflective tone
@@ -840,6 +787,7 @@ def run_motivation():
         log("[WARN] Using fallback quote")
 
     log(f"Quote: {quote[:80]}...")
+    wait_until_send_time("motivation")
     msg = f"🌅 Suprabhat, Arjuna JEE 2.0!\n\n{quote}\n\n— Lage raho. Tumhara IIT tumhara wait kar raha hai. 💪"
 
     success = 0
@@ -878,13 +826,13 @@ def run_motivation():
         log("⚠️  Motivation sent to some groups.")
         send_alert(
             f"⚠️ Morning Motivation — {fail} groups failed",
-            f"Sent: {success}/5\nFailed: {fail}/5\nDate: {date.today()}\nQuote: {quote}"
+            f"Sent: {success}/5\nFailed: {fail}/5\nDate: {today_ist()}\nQuote: {quote}"
         )
     else:
         log("✅ Motivation mode complete.")
         send_alert(
             "✅ Morning Motivation Sent",
-            f"Sent to all 5 groups.\nDate: {date.today()}\nQuote: {quote}"
+            f"Sent to all 5 groups.\nDate: {today_ist()}\nQuote: {quote}"
         )
 
 
@@ -894,7 +842,7 @@ def run_quiz():
     log("=== MODE: QUIZ (1 PM) ===")
 
     history  = load_json(HISTORY_FILE, {"used": []})
-    weekday  = date.today().weekday()
+    weekday  = today_ist().weekday()
     subjects = list(SUBJECT_MIXES[weekday % len(SUBJECT_MIXES)])
     log(f"Today's subjects: {subjects}")
 
@@ -940,7 +888,7 @@ def run_quiz():
     # Save whatever we have (even partial) so solution mode can still run
     if questions:
         partial = {
-            "date": str(date.today()),
+            "date": str(today_ist()),
             "questions": questions[:5],
             "polls_confirmed_sent": False
         }
@@ -968,6 +916,7 @@ def run_quiz():
 
     intro = generate_intro_message(subjects)
     log(f"Intro: {intro[:80]}...")
+    wait_until_send_time("quiz")
 
     total_sent = 0
     total_fail = 0
@@ -986,7 +935,7 @@ def run_quiz():
 
     # Save questions locally — daily.yml will upload as artifact
     questions_data = {
-        "date": str(date.today()),
+        "date": str(today_ist()),
         "questions": questions,
         "polls_confirmed_sent": total_sent > 0,
         "sent_count": total_sent,
@@ -1018,13 +967,13 @@ def run_quiz():
         log(f"⚠️  Quiz sent with {total_fail} failures.")
         send_alert(
             f"⚠️ Quiz — {total_fail} sends failed",
-            f"Sent: {total_sent}\nFailed: {total_fail}\nSubjects: {subjects}\nDate: {date.today()}"
+            f"Sent: {total_sent}\nFailed: {total_fail}\nSubjects: {subjects}\nDate: {today_ist()}"
         )
     else:
         log("✅ Quiz mode complete.")
         send_alert(
             "✅ Polls Sent",
-            f"5 polls sent to all groups.\nSubjects: {subjects}\nDate: {date.today()}\n\n"
+            f"5 polls sent to all groups.\nSubjects: {subjects}\nDate: {today_ist()}\n\n"
             + "\n".join(
                 f"Q{i+1} [{q.get('subject','')}]: {q.get('question','')[:80]}"
                 for i, q in enumerate(questions)
@@ -1082,6 +1031,7 @@ def run_solution():
 
     log(f"Loaded {len(questions)} questions.")
     letters = ["A", "B", "C", "D"]
+    wait_until_send_time("solution")
 
     total_sent = 0
     total_fail = 0
@@ -1126,18 +1076,18 @@ def run_solution():
         log(f"⚠️  Solutions sent with {total_fail} failures.")
         send_alert(
             f"⚠️ Solutions — {total_fail} messages failed",
-            f"Sent: {total_sent}\nFailed: {total_fail}\nDate: {date.today()}"
+            f"Sent: {total_sent}\nFailed: {total_fail}\nDate: {today_ist()}"
         )
     else:
         log("✅ Solution mode complete.")
-        send_alert("✅ Solutions Sent", f"All solutions sent to all groups.\nDate: {date.today()}")
+        send_alert("✅ Solutions Sent", f"All solutions sent to all groups.\nDate: {today_ist()}")
 
 
 # ─── MODE: CHECKIN (5 PM daily) ───────────────────────────────────────────────
 
 def run_checkin():
     log("=== MODE: CHECKIN (5 PM) ===")
-    is_saturday = date.today().weekday() == 5
+    is_saturday = today_ist().weekday() == 5
 
     if is_saturday:
         log("Saturday — generating weekly review...")
@@ -1151,6 +1101,7 @@ def run_checkin():
         email_subject = "✅ Daily Checkin Sent"
 
     log(f"Message: {message[:80]}...")
+    wait_until_send_time("checkin")
 
     total_sent = 0
     total_fail = 0
@@ -1180,103 +1131,11 @@ def run_checkin():
         log(f"⚠️  Checkin sent with {total_fail} failures.")
         send_alert(
             f"⚠️ Checkin — {total_fail} sends failed",
-            f"Sent: {total_sent}\nFailed: {total_fail}\nDate: {date.today()}"
+            f"Sent: {total_sent}\nFailed: {total_fail}\nDate: {today_ist()}"
         )
     else:
         log("✅ Checkin mode complete.")
-        send_alert(email_subject, f"Checkin sent to all groups.\nDate: {date.today()}")
-
-
-# ─── MODE: COLLEGE (3 PM Mon-Wed-Fri) ────────────────────────────────────────
-
-def run_college():
-    log("=== MODE: COLLEGE PHOTO (3 PM) ===")
-
-    if not GDRIVE_SA_JSON or not GDRIVE_FOLDER_ID:
-        raise Exception("GDRIVE_SA_JSON or GDRIVE_FOLDER_ID secret is missing.")
-
-    log("Connecting to Google Drive...")
-    service    = get_drive_service()
-    all_photos = list_drive_photos(service)
-    log(f"Found {len(all_photos)} photos in Drive folder.")
-
-    if not all_photos:
-        send_alert("⚠️ College Photo — No photos in Drive", "Add photos to the Drive folder.")
-        sys.exit(1)
-
-    sent_data = load_json(SENT_PHOTOS_FILE, {"sent": []})
-    sent_ids  = set(sent_data.get("sent", []))
-    all_ids   = {p["id"] for p in all_photos}
-    unsent    = [p for p in all_photos if p["id"] not in sent_ids]
-    log(f"Unsent photos: {len(unsent)} / {len(all_photos)}")
-
-    if not unsent:
-        log("All photos sent — resetting cycle.")
-        send_alert(
-            "📸 College Photos — Cycle complete, restarting",
-            f"All {len(all_photos)} photos sent. Starting cycle again."
-        )
-        sent_data["sent"] = []
-        unsent = all_photos
-
-    photo = random.choice(unsent)
-    log(f"Selected: {photo['name']}")
-
-    ext      = Path(photo["name"]).suffix or ".jpg"
-    tmp_path = f"college_photo{ext}"
-    download_drive_photo(service, photo["id"], tmp_path)
-    file_size_kb = Path(tmp_path).stat().st_size // 1024
-    log(f"Downloaded: {tmp_path} ({file_size_kb} KB)")
-
-    log("Generating caption via Groq...")
-    caption = generate_college_caption(photo["name"])
-    log(f"Caption: {caption}")
-
-    log("Uploading to PW...")
-    image_id = upload_image(tmp_path)
-
-    total_sent = 0
-    total_fail = 0
-
-    for group in GROUPS:
-        log(f"Sending to {group['name']}...")
-        ok = send_image_message(group, image_id, file_size_kb)
-        total_sent += 1 if ok else 0
-        total_fail += 0 if ok else 1
-        time.sleep(0.5)
-        ok = send_message(group, caption)
-        total_sent += 1 if ok else 0
-        total_fail += 0 if ok else 1
-
-    sent_data["sent"].append(photo["id"])
-    sent_data["sent"] = [i for i in sent_data["sent"] if i in all_ids]
-    save_json(SENT_PHOTOS_FILE, sent_data)
-    log(f"Marked sent. Remaining: {len(all_photos) - len(sent_data['sent'])}/{len(all_photos)}")
-
-    Path(tmp_path).unlink(missing_ok=True)
-
-    if total_sent == 0:
-        msg_alert = (
-            f"❌ College Photo FAILED — 0/{total_sent + total_fail} sends succeeded.\n"
-            f"Most likely cause: PW_TOKEN expired.\n\n"
-            f"Fix: pw.live → any group chat → DevTools → Network tab → copy Authorization header → "
-            f"GitHub Secrets → PW_TOKEN → Update"
-        )
-        log(f"❌ {msg_alert}")
-        send_alert("❌ College Photo FAILED — Token likely expired", msg_alert)
-        sys.exit(1)
-    elif total_fail > 0:
-        log(f"⚠️  College photo sent with {total_fail} failures.")
-        send_alert(
-            f"⚠️ College Photo — {total_fail} sends failed",
-            f"Sent: {total_sent}\nFailed: {total_fail}\nPhoto: {photo['name']}\nDate: {date.today()}"
-        )
-    else:
-        log("✅ College photo mode complete.")
-        send_alert(
-            "✅ College Photo Sent",
-            f"Photo: {photo['name']}\nCaption: {caption}\nDate: {date.today()}"
-        )
+        send_alert(email_subject, f"Checkin sent to all groups.\nDate: {today_ist()}")
 
 
 # ─── MAIN ─────────────────────────────────────────────────────────────────────
@@ -1285,7 +1144,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--mode",
-        choices=["quiz", "solution", "motivation", "checkin", "college"],
+        choices=["quiz", "solution", "motivation", "checkin"],
         required=True,
     )
     args = parser.parse_args()
@@ -1300,8 +1159,6 @@ def main():
             run_solution()
         elif args.mode == "checkin":
             run_checkin()
-        elif args.mode == "college":
-            run_college()
     except Exception as e:
         err = traceback.format_exc()
         log(f"❌ FATAL ERROR:\n{err}")
