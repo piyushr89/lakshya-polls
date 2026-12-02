@@ -2,11 +2,13 @@ name: Arjuna JEE 2.0 — Daily Automation
 
 on:
   schedule:
-    - cron: '30 22 * * *'      # 4:00 AM IST  → motivation
-    - cron: '30 3 * * 1-5'     # 9:00 AM IST  → quiz
-    - cron: '30 5 * * 1,3,5'   # 11:00 AM IST → college photo
-    - cron: '30 7 * * *'       # 1:00 PM IST  → checkin
-    - cron: '30 12 * * 1-5'    # 6:00 PM IST  → solutions
+    # Jobs START ~45 min before the real send time (GitHub cron runs late);
+    # send_polls.py then waits until the exact IST time in SEND_TIMES.
+    # Times are UTC. IST = UTC + 5:30.
+    - cron: '45 1 * * *'       # starts 07:15 IST → sends 08:00 IST  motivation
+    - cron: '45 6 * * 1-5'     # starts 12:15 IST → sends 13:00 IST  quiz
+    - cron: '45 10 * * *'      # starts 16:15 IST → sends 17:00 IST  checkin
+    - cron: '45 15 * * 1-5'    # starts 21:15 IST → sends 22:00 IST  solutions
 
   workflow_dispatch:
     inputs:
@@ -18,13 +20,13 @@ on:
         options:
           - motivation
           - quiz
-          - college
           - checkin
           - solution
 
 jobs:
   run:
     runs-on: ubuntu-latest
+    timeout-minutes: 90          # job may sleep up to 60 min before sending
     permissions:
       contents: write
 
@@ -48,14 +50,14 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "MODE=${{ github.event.inputs.mode }}" >> $GITHUB_ENV
+            echo "SKIP_WAIT=1" >> $GITHUB_ENV   # manual runs send immediately
           else
             SCHEDULE="${{ github.event.schedule }}"
             case "$SCHEDULE" in
-              "30 22 * * *")     echo "MODE=motivation" >> $GITHUB_ENV ;;
-              "30 3 * * 1-5")    echo "MODE=quiz"       >> $GITHUB_ENV ;;
-              "30 5 * * 1,3,5")  echo "MODE=college"    >> $GITHUB_ENV ;;
-              "30 7 * * *")      echo "MODE=checkin"    >> $GITHUB_ENV ;;
-              "30 12 * * 1-5")   echo "MODE=solution"   >> $GITHUB_ENV ;;
+              "45 1 * * *")      echo "MODE=motivation" >> $GITHUB_ENV ;;
+              "45 6 * * 1-5")    echo "MODE=quiz"       >> $GITHUB_ENV ;;
+              "45 10 * * *")     echo "MODE=checkin"    >> $GITHUB_ENV ;;
+              "45 15 * * 1-5")   echo "MODE=solution"   >> $GITHUB_ENV ;;
               *)                 echo "MODE=motivation" >> $GITHUB_ENV ;;
             esac
           fi
